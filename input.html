@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Shop Pay</title>
+
+    <script src="https://cdn.shopify.com/shopifycloud/shop-js/shop-pay-payment-request.js"></script>
+
+    <style>
+        body {
+            font: 15px/1.5 -apple-system, system-ui, sans-serif;
+            max-width: 640px;
+            margin: 3rem auto;
+            padding: 0 1rem;
+        }
+        #order { border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.25rem; }
+        #order div { display: flex; justify-content: space-between; }
+        #order .total { font-weight: 600; border-top: 1px solid #ddd; margin-top: .5rem; padding-top: .5rem; }
+        #button { margin: 1.5rem 0; }
+        #login { position: relative; max-width: 262px; }
+        #login label { display: block; font-weight: 600; margin-bottom: .25rem; }
+        /* The input Shop Pay listens on. It stays in the layout, stacked
+           exactly over the visible field, so the SDK still anchors its login
+           prompt to the right spot. Users can't see, click or tab to it. */
+        #email {
+            position: absolute;
+            left: 0;
+            bottom: 0;
+            opacity: 0;
+            pointer-events: none;
+        }
+        #email, #visible-email {
+            width: 100%;
+            box-sizing: border-box;
+            padding: .6rem .75rem;
+            font: inherit;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+        }
+        #log {
+            background: #f6f6f6;
+            border-radius: 8px;
+            padding: 1rem;
+            font: 12px/1.6 ui-monospace, monospace;
+            white-space: pre-wrap;
+            min-height: 4rem;
+        }
+        shop-pay-payment-request-button {
+            --shop-pay-button-width: 262px;
+            --shop-pay-button-height: 48px;
+            --shop-pay-button-border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+
+<h1>Checkout</h1>
+
+
+<div id="button"></div>
+
+<nav>
+    <button type="button" data-step="contact">Contact</button>
+    <button type="button" data-step="shipping">Shipping</button>
+</nav>
+
+<!-- Each step is rendered into here by script; switching steps replaces it. -->
+<main id="checkout-step"></main>
+
+<script>
+    // -----------------------------------------------------------------
+    // Change your shop details here
+    // -----------------------------------------------------------------
+
+    const SHOP = {
+        
+    };
+
+    const PAYMENT_REQUEST = {
+        lineItems: [
+            {
+                label: "Sample T-Shirt",
+                sku: "SAMPLE-TSHIRT",
+                quantity: 1,
+                requiresShipping: true,
+                // Required. The checkout reads `.amount` off these to render
+                // the line, so they must be set even when undiscounted.
+                originalItemPrice: { amount: "10.00", currencyCode: "USD" },
+                finalItemPrice: { amount: "10.00", currencyCode: "USD" },
+                originalLinePrice: { amount: "10.00", currencyCode: "USD" },
+                finalLinePrice: { amount: "10.00", currencyCode: "USD" },
+            },
+        ],
+        // discountCodes, shippingLines and deliveryMethods are all required.
+        discountCodes: [],
+        // `code` is the shipping rate's service code, and must match the
+        // `code` of one of the deliveryMethods below.
+        shippingLines: [
+            { label: "Free Shipping", code: "standard", amount: { amount: "0.00", currencyCode: "USD" } },
+        ],
+        deliveryMethods: [
+            {
+                code: "standard",
+                label: "Free Shipping",
+                amount: { amount: "0.00", currencyCode: "USD" },
+                deliveryExpectationLabel: "Arrives in 5-7 business days",
+            },
+        ],
+        subtotal: { amount: "10.00", currencyCode: "USD" },
+        totalShippingPrice: { finalTotal: { amount: "0.00", currencyCode: "USD" } },
+        totalTax: { amount: "0.80", currencyCode: "USD" },
+        total: { amount: "10.80", currencyCode: "USD" },
+        presentmentCurrency: "USD",
+        locale: "en",
+    };
+
+   
+    const INPUT_FIELDS = [
+        'lineItems', 'shippingLines', 'deliveryMethods', 'discountCodes', 'discounts',
+        'subtotal', 'totalShippingPrice', 'totalTax', 'total', 'presentmentCurrency',
+        'locale', 'paymentMethod',
+    ];
+
+    
+    const toInput = (request) =>
+        Object.fromEntries(Object.entries(request).filter(([key]) => INPUT_FIELDS.includes(key)));
+
+    // Generic Graphql function
+    async function graphql(query, variables) {
+        const res = await fetch(`https://${SHOP.domain}/api/${SHOP.apiVersion}/graphql.json`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Shopify-Storefront-Access-Token': SHOP.storefrontToken,
+            },
+            body: JSON.stringify({ query, variables }),
+        });
+        const json = await res.json();
+        if (json.errors?.length) throw new Error(json.errors.map((e) => e.message).join('; '));
+        return json.data;
+    }
+
+    // Graphql to init your session
+    async function createSession(request) {
+        const data = await graphql(`
+            mutation Create($sourceIdentifier: String!, $paymentRequest: ShopPayPaymentRequestInput!) {
+                shopPayPaymentRequestSessionCreate(
+                    sourceIdentifier: $sourceIdentifier
+                    paymentRequest: $paymentRequest
+                ) {
+                    shopPayPaymentRequestSession { token checkoutUrl sourceIdentifier }
+                    userErrors { field message }
+                }
+            }
+        `, { sourceIdentifier: crypto.randomUUID(), paymentRequest: toInput(request) });
+
+        const { shopPayPaymentRequestSession, userErrors } = data.shopPayPaymentRequestSessionCreate;
+        if (userErrors?.length) {
+            console.error("error creating session", userErrors);
+        }
+
+        return shopPayPaymentRequestSession;
+    }
+
+    // Graphql to submit your session
+    async function submitSession(token, request) {
+        const data = await graphql(`
+            mutation Submit($token: String!, $paymentRequest: ShopPayPaymentRequestInput!, $idempotencyKey: String!, $orderName: String!) {
+                shopPayPaymentRequestSessionSubmit(
+                    token: $token
+                    paymentRequest: $paymentRequest
+                    idempotencyKey: $idempotencyKey
+                    orderName: $orderName
+                ) {
+                    paymentRequestReceipt { processingStatusType token }
+                    userErrors { field message }
+                }
+            }
+        `, { token, paymentRequest: toInput(request), idempotencyKey: crypto.randomUUID(), orderName: "Order " + crypto.randomUUID() });
+
+        const { paymentRequestReceipt, userErrors } = data.shopPayPaymentRequestSessionSubmit;
+        if (userErrors?.length) throw new Error(JSON.stringify(userErrors));
+        return paymentRequestReceipt;
+    }
+
+    
+    // Handlers for the session
+    function attachHandlers(session) {
+        const build = (patch) => window.ShopPay.PaymentRequest.build({ ...session.paymentRequest, ...patch });
+
+        session.addEventListener("sessionrequested", async () => {
+            try {
+                const created = await createSession(PAYMENT_REQUEST);
+                session.completeSessionRequest({
+                    token: created.token,
+                    checkoutUrl: created.checkoutUrl,
+                    sourceIdentifier: created.sourceIdentifier,
+                    updatedPaymentRequest: window.ShopPay.PaymentRequest.build(PAYMENT_REQUEST),
+                });
+            } catch (error) {
+                session.close();
+            }
+        });
+
+        // The shipping step renders a loading state until these respond. Free
+        // shipping is the only option, so the totals never change.
+        const shippingUpdate = () => ({
+            updatedPaymentRequest: build({
+                deliveryMethods: PAYMENT_REQUEST.deliveryMethods,
+                shippingLines: PAYMENT_REQUEST.shippingLines,
+                totalShippingPrice: PAYMENT_REQUEST.totalShippingPrice,
+                total: PAYMENT_REQUEST.total,
+            }),
+        });
+
+        session.addEventListener("shippingaddresschanged", () =>
+            session.completeShippingAddressChange(shippingUpdate()));
+
+        session.addEventListener("deliverymethodchanged", () =>
+            session.completeDeliveryMethodChange(shippingUpdate()));
+
+        session.addEventListener("paymentconfirmationrequested", async (event) => {
+            try {
+                // The one-time payment token lives on this event only; the SDK
+                // never merges it into session.paymentRequest. Submitting
+                // without it leaves the payment unprocessed.
+                const receipt = await submitSession(session.token, {
+                    ...session.paymentRequest,
+                    paymentMethod: event.paymentMethod,
+                });
+                console.log('receipt', receipt);
+                session.completePaymentConfirmationRequest();
+            } catch (error) {
+                session.completePaymentConfirmationRequest({
+                    errors: [{ type: "generalError", message: error.message }],
+                });
+            }
+        });
+
+        // Reloading tears down the checkout iframe outright, sidestepping the
+        // SDK's one-shot close() racing the post-payment navigation.
+        session.addEventListener("paymentcomplete", (event) => {
+            console.log('payment complete', event.processingStatus);
+            session.close();
+            window.location.reload();
+        });
+
+        session.addEventListener("paymentattemptfailed", (event) => {
+            console.error('payment attempt failed', event.error);
+        });
+
+        session.addEventListener("windowclosed", () => console.log('window closed'));
+    }
+
+    // -----------------------------------------------------------------
+    // Start
+    // -----------------------------------------------------------------
+
+    window.ShopPay.PaymentRequest.configure({
+        shopId: SHOP.shopId,
+        clientId: SHOP.clientId,
+        debug: true,
+        locale: "en",
+        discountCodeField: false,
+    });
+
+    const session = window.ShopPay.PaymentRequest.createSession({
+        paymentRequest: window.ShopPay.PaymentRequest.build(PAYMENT_REQUEST),
+    });
+
+    attachHandlers(session);
+    window.session = session;
+
+    // The button lives outside the steps, so it is rendered once and stays
+    // on the page while the steps change.
+    window.ShopPay.PaymentRequest.createButton().render('#button');
+
+
+    // -----------------------------------------------------------------
+    // Checkout steps (client-side routing)
+    // -----------------------------------------------------------------
+
+    const stepHost = document.getElementById('checkout-step');
+    let savedEmail = ''; // kept across steps, like a form library would
+
+    // Runs every time the Contact step mounts: first visit and every return.
+    function mountContact() {
+        // The buyer types into #visible-email. Shop Pay listens on the hidden
+        // #email, and script copies the value across. The SDK's login is
+        // rendered into #login, the wrapper around both inputs. (Rendering
+        // into a separate empty container stopped the popup showing at all.)
+        stepHost.innerHTML = `
+            <h2>Contact</h2>
+            <div id="login">
+                <label for="visible-email">Email</label>
+                <input id="visible-email" name="email" type="email" autocomplete="email" />
+                <input id="email" type="email" tabindex="-1" aria-hidden="true" autocomplete="off" />
+            </div>
+        `;
+
+        const visibleEmail = document.getElementById('visible-email');
+        const shopPayEmail = document.getElementById('email');
+
+        // Restore the saved email into both inputs before the SDK mounts,
+        // so it picks the value up on render.
+        visibleEmail.value = savedEmail;
+        shopPayEmail.value = savedEmail;
+
+        // Copy into the hidden input. Setting .value fires no events, so
+        // dispatch `input`, which is what the SDK listens for.
+        const syncEmail = () => {
+            const email = visibleEmail.value.trim();
+            if (shopPayEmail.value === email) return;
+            shopPayEmail.value = email;
+            shopPayEmail.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+
+        // Copy once typing pauses, so the SDK sees whole addresses.
+        let syncTimer;
+        visibleEmail.addEventListener('input', () => {
+            savedEmail = visibleEmail.value;
+            clearTimeout(syncTimer);
+            syncTimer = setTimeout(syncEmail, 400);
+        });
+        // Autofill and blur: copy right away.
+        visibleEmail.addEventListener('change', () => {
+            clearTimeout(syncTimer);
+            syncEmail();
+        });
+
+        // The inputs and container must be in the DOM before this runs.
+        window.ShopPay.PaymentRequest.createLogin({ emailInputId: 'email' }).render('#login');
+    }
+
+    function mountShipping() {
+        // Replacing the step removes the email input and the Shop Pay login with it.
+        stepHost.innerHTML = '<h2>Shipping</h2>';
+    }
+
+    document.querySelectorAll('nav button').forEach((button) => {
+        button.addEventListener('click', () => {
+            if (button.dataset.step === 'contact') mountContact();
+            else mountShipping();
+        });
+    });
+
+    mountContact();
+
+</script>
+
+</body>
+</html>
